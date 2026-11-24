@@ -539,6 +539,7 @@ class _PoseNode(Node):
         # Drop the old frame if the queue is full (no backpressure).
         try:
             self._frame_queue.put_nowait(msg.data)
+            log.info("================================= receive data")
         except queue.Full:
             log.info(f"_queue_dropped")
             try:
