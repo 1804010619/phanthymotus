@@ -2,7 +2,11 @@
  * channels.js — Channel management panel (Telegram/Slack configuration + user management).
  */
 
+import { openQQOnboarding } from './qr-onboarding.js';
+import { openWecomOnboarding } from './wecom-onboarding.js';
+
 let _overlay, _channelList, _addBtn;
+let _closeQQ, _closeWecom;
 let _channels = [];
 let _usersList;
 
@@ -31,6 +35,8 @@ function _open() {
 }
 
 function _close() {
+  _closeQQ?.();
+  _closeWecom?.();
   _overlay.classList.add('hidden');
 }
 
@@ -53,7 +59,7 @@ function _renderChannels(channels) {
     _channelList.innerHTML = `
       <div class="channel-empty">
         <p>No channels configured</p>
-        <p style="font-size:12px;color:var(--text-dim);margin-top:4px">Add a Telegram, Slack, or Feishu bot to enable remote messaging control</p>
+        <p style="font-size:12px;color:var(--text-dim);margin-top:4px">Add a bot to receive and reply to messages</p>
       </div>`;
     return;
   }
@@ -76,6 +82,11 @@ function _renderChannels(channels) {
           <button class="btn-ghost btn-sm" data-channel-action="trusted-bots">
             Trusted Bots: ${(ch.trusted_bots || []).length}
           </button>` : ''}
+        ${ch.platform === 'qq' ? `
+          <button class="btn-ghost btn-sm" data-channel-action="qq-group">
+            群聊 @：${ch.group_enabled ? '已开启' : '已关闭'}
+          </button>
+          <span class="channel-users-hint">${ch.canvas_ready ? 'Canvas 已就绪' : 'Canvas 待就绪'}</span>` : ''}
         <button class="btn-ghost btn-sm" data-channel-action="stop">Stop</button>
         <button class="btn-ghost btn-sm" data-channel-action="restart">Restart</button>
         <button class="btn-ghost btn-sm btn-danger" data-channel-action="delete">Delete</button>
@@ -87,6 +98,7 @@ function _renderChannels(channels) {
 // ── Add channel form ──────────────────────────────────────────────────────────
 
 function _showAddForm() {
+  if (document.getElementById('channel-add-form')) return;
   const formHtml = `
     <div class="channel-add-form" id="channel-add-form">
       <div class="channel-form-row">
@@ -96,6 +108,8 @@ function _showAddForm() {
           <option value="slack">Slack</option>
           <option value="feishu">Feishu (飞书)</option>
           <option value="lan">LAN (机器人之间)</option>
+          <option value="wecom">WeCom (企业微信)</option>
+          <option value="qq">QQ</option>
         </select>
       </div>
       <div class="channel-form-row">
@@ -117,6 +131,18 @@ function _showAddForm() {
       <div class="channel-form-row hidden" id="channel-form-app-secret-row">
         <label>App Secret</label>
         <input type="password" id="channel-form-app-secret" placeholder="App Secret" />
+      </div>
+      <div class="channel-form-row hidden" id="channel-form-wecom-qr-row">
+        <button class="btn-ghost btn-sm" type="button" id="channel-form-wecom-qr">企业微信扫码授权</button>
+        <span class="channel-users-hint">先填写渠道 ID，再扫码授权；也可手动填写已有机器人凭据</span>
+      </div>
+      <div class="channel-form-row hidden" id="channel-form-bot-id-row">
+        <label>Bot ID</label>
+        <input type="text" id="channel-form-bot-id" placeholder="API 模式长连接 Bot ID" />
+      </div>
+      <div class="channel-form-row hidden" id="channel-form-wecom-secret-row">
+        <label>Secret</label>
+        <input type="password" id="channel-form-wecom-secret" placeholder="长连接专用 Secret" />
       </div>
       <div class="channel-form-row hidden" id="channel-form-lan-hint">
         <label>说明</label>
@@ -145,6 +171,7 @@ function _showAddForm() {
     const p = platformSel.value;
     const isSlack = p === 'slack';
     const isFeishu = p === 'feishu';
+    const isWecom = p === 'wecom';
     // lan needs no credentials at all: a peer is trusted because it is in the
     // peers table with a pinned public key (Settings → 多机协同), and every
     // request carries an Ed25519 signature. So every field below is hidden and
@@ -156,15 +183,44 @@ function _showAddForm() {
     document.getElementById('channel-form-app-token-row').classList.toggle('hidden', !isSlack);
     document.getElementById('channel-form-app-id-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-app-secret-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-bot-id-row').classList.toggle('hidden', !isWecom);
+    document.getElementById('channel-form-wecom-qr-row').classList.toggle('hidden', !isWecom);
+    document.getElementById('channel-form-wecom-secret-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
-    document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan);
+    document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan || isWecom);
   }
 
-  platformSel.addEventListener('change', updateFormFields);
+  platformSel.addEventListener('change', () => {
+    if (platformSel.value !== 'qq') {
+      updateFormFields();
+      return;
+    }
+    form.replaceChildren();
+    _addBtn.disabled = true;
+    _closeQQ = openQQOnboarding(form, () => {
+      _closeQQ = null;
+      _addBtn.disabled = false;
+      form.remove();
+      _loadChannels();
+    });
+  });
   updateFormFields();
 
+  document.getElementById('channel-form-wecom-qr').addEventListener('click', () => {
+    const id = document.getElementById('channel-form-id').value.trim();
+    if (!id) { alert('请先填写渠道 ID。'); return; }
+    if (_channels.some(ch => ch.id === id)) { alert('该渠道 ID 已存在，请使用其他 ID。'); return; }
+    form.replaceChildren();
+    _addBtn.disabled = true;
+    _closeWecom = openWecomOnboarding(form, id, () => {
+      _closeWecom = null;
+      _addBtn.disabled = false;
+      form.remove();
+      _loadChannels();
+    });
+  });
   document.getElementById('channel-form-submit').addEventListener('click', () => _submitAdd(form));
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
 }
@@ -179,6 +235,8 @@ async function _submitAdd(formEl) {
   const appToken = document.getElementById('channel-form-app-token')?.value.trim() || '';
   const appId = document.getElementById('channel-form-app-id')?.value.trim() || '';
   const appSecret = document.getElementById('channel-form-app-secret')?.value.trim() || '';
+  const botId = document.getElementById('channel-form-bot-id')?.value.trim() || '';
+  const wecomSecret = document.getElementById('channel-form-wecom-secret')?.value.trim() || '';
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
@@ -198,6 +256,10 @@ async function _submitAdd(formEl) {
     if (!appId || !appSecret) { alert('App ID and App Secret are required'); return; }
     config.app_id = appId;
     config.app_secret = appSecret;
+  } else if (platform === 'wecom') {
+    if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
+    config.bot_id = botId;
+    config.secret = wecomSecret;
   }
 
   // 进入 loading 状态
@@ -244,11 +306,29 @@ function _handleChannelAction(e) {
   if (!channel) return;
 
   switch (btn.dataset.channelAction) {
+    case 'qq-group': _setQQGroup(channel, btn); break;
     case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
     case 'trusted-bots': _showTrustedBots(channel, item); break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
-    case 'delete':     _channelDelete(channel.id); break;
+    case 'delete':     _confirmChannelDelete(channel, item, btn); break;
+  }
+}
+
+async function _setQQGroup(channel, btn) {
+  btn.disabled = true;
+  try {
+    const response = await fetch('/api/channel/qq/' + encodeURIComponent(channel.id) + '/group', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ group_enabled: !channel.group_enabled }),
+    });
+    if (!response.ok) throw new Error();
+    await _loadChannels();
+  } catch {
+    alert('QQ 群聊设置未能更新，请稍后重试。');
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -422,18 +502,44 @@ async function _channelRestart(id, btn) {
   }
 }
 
-async function _channelDelete(id) {
-  if (!confirm(`Delete channel "${id}"?`)) return;
-  try {
-    const res = await fetch(`/api/channel/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      alert(j.detail || `Delete failed (${res.status})`);
+function _confirmChannelDelete(channel, item, trigger) {
+  item.insertAdjacentHTML('beforeend', `
+    <div class="channel-delete-confirm">
+      <p>${channel.platform === 'qq' ? '删除此渠道及本地连接凭证？' : '删除此渠道？'}</p>
+      <p class="channel-item-error" role="alert" hidden></p>
+      <div class="channel-form-actions">
+        <button class="btn-ghost btn-sm" type="button" data-delete-cancel>取消</button>
+        <button class="btn-danger btn-sm" type="button" data-delete-confirm>确认删除</button>
+      </div>
+    </div>`);
+  const panel = item.lastElementChild;
+  const cancel = panel.querySelector('[data-delete-cancel]');
+  const confirm = panel.querySelector('[data-delete-confirm]');
+  const error = panel.querySelector('[role=alert]');
+  trigger.disabled = true;
+  cancel.focus();
+  cancel.onclick = () => {
+    panel.remove();
+    trigger.disabled = false;
+    trigger.focus();
+  };
+  confirm.onclick = async () => {
+    cancel.disabled = confirm.disabled = true;
+    error.hidden = true;
+    try {
+      const res = await fetch(`/api/channel/${encodeURIComponent(channel.id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(typeof data.detail === 'string' ? data.detail : `删除失败（${res.status}）`);
+      }
+      await _loadChannels();
+    } catch (e) {
+      error.textContent = e.message;
+      error.hidden = false;
+    } finally {
+      cancel.disabled = confirm.disabled = false;
     }
-    _loadChannels();
-  } catch (e) {
-    alert('Delete failed: ' + e.message);
-  }
+  };
 }
 
 // ── Users (ACL role management) ─────────────────────────────────────────────
@@ -572,6 +678,7 @@ function _platformIcon(platform) {
     case 'slack':    return '◆';
     case 'feishu':   return '飞';
     case 'lan':      return '⇄';
+    case 'wecom':    return '企';
     case 'whatsapp': return '◉';
     default:         return '◇';
   }

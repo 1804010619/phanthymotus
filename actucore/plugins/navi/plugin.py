@@ -43,18 +43,27 @@ from dataclasses import replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
+from . import camera as camera_mod
 from . import depth as depth_mod
+from . import lidar as lidar_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
+from . import reactive as reactive_mod
 
 log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/navi/cmd"
 CONTROL_MODE = "twist"
 ACTION_DIM = 6
+REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
+_DEPTH_PAIR_HISTORY = 8
+_ACP_TIMEOUT_S = 300
+_ACP_CALLBACK_TIMEOUT_S = 10
+
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
 TOPIC_FORMAT = "control/velocity"
+HEAD_TOPIC_FORMAT = "control/head_velocity"
 
 # How often the descriptor is echoed back into the stream. See next_command.
 _DESCRIPTOR_EVERY = 50
@@ -78,7 +87,7 @@ TWIST_AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 _TUNING_FIELDS = ("stop_distance_m",)
 _BOOL_TUNING_FIELDS = frozenset(("use_lateral",))
 _RUNTIME_CONFIG_FIELDS = frozenset((*_TUNING_FIELDS, "obstacle_stop_m",
-                                    "slow_distance_m", "align_full_stop",
+                                    "slow_distance_m",
                                     "vx_max", "vy_max", "wz_max",
                                     "search_rate", "use_lateral"))
 # Older saved canvases still send these keys on start. Nominal gains and gain
@@ -86,10 +95,22 @@ _RUNTIME_CONFIG_FIELDS = frozenset((*_TUNING_FIELDS, "obstacle_stop_m",
 # arrival tolerance belongs to one navigate_to action.
 _IGNORED_LEGACY_FIELDS = frozenset(("k_yaw", "k_fwd", "adaptive_k_yaw",
                                     "adaptive_k_fwd", "response_yaw_gain",
-                                    "stop_tolerance_m"))
+                                    "stop_tolerance_m", "align_full_stop"))
 
 
-def _sensor_qos():
+def _new_callback_group(node):
+    """Allocate an isolated ROS2 callback group on real rclpy nodes."""
+    if not hasattr(node, "default_callback_group"):
+        return None
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    return MutuallyExclusiveCallbackGroup()
+
+
+def _cb_kwargs(group):
+    return {"callback_group": group} if group is not None else {}
+
+
+def _sensor_qos(depth=2):
     """BEST_EFFORT, to match what every producer this card reads actually uses.
 
     **A reliable subscriber does not match a best-effort publisher.** ROS2 treats
@@ -104,16 +125,23 @@ def _sensor_qos():
     visual_depth both use `_PUB_QOS`, the R1 driver's loco_state uses
     `_LOW_LAT_QOS`, and all three would rather drop a frame than block on one.
 
-    Depth 2 rather than 10: this card only ever reads the newest sample, and a
-    deeper queue just means the frame it eventually processes is older.
+    Latest-value inputs use depth 2. Capture mounts carry distinct frame stamps.
     """
     from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                            ReliabilityPolicy)
 
     return QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                       history=HistoryPolicy.KEEP_LAST,
-                      depth=2,
+                      depth=depth,
                       durability=DurabilityPolicy.VOLATILE)
+
+
+def _translates(descriptor: dict) -> bool:
+    """Whether a twist action space has a non-zero vx or vy limit."""
+    limits = descriptor.get("limits") or {}
+    return any(abs(float(bound[i] or 0.0)) > 1e-6
+               for bound in (limits.get("upper") or [], limits.get("lower") or [])
+               for i in (0, 1) if i < len(bound))
 
 
 class NaviPlugin:
@@ -128,6 +156,8 @@ class NaviPlugin:
         # given a custom one keeps the pair together.
         self._view_topic = str(self._cfg.get("view_topic") or
                                (self._topic.rsplit("/", 1)[0] + "/view"))
+        self._head_topic = str(self._cfg.get("head_topic") or
+                               (self._topic.rsplit("/", 1)[0] + "/head_cmd"))
         self._view_hz = float(self._cfg.get("view_hz", 5.0))
         # How much of the depth colour is mixed over the camera frame, 0..1.
         self._view_blend = max(0.0, min(1.0, float(
@@ -138,19 +168,31 @@ class NaviPlugin:
         # other plugin here that holds per-instance state.
         self._lock = threading.RLock()
         self._descriptor: dict = {}
+        self._head_descriptor: dict = {}
         self._node = None
         self._publisher = None
+        self._head_publisher = None
         self._timer = None
         self._running = False
         self._starting = False
+        self._stopping = False
         self._start_cancelled = False
         self._paused = False
         self._rate_hz = 10.0
         self._ttl_ms = 300
+        self._head_ttl_ms = 300
         self._seq = 0
+        self._head_seq = 0
         self._published = 0
+        self._head_published = 0
+        self._publish_failures = 0
+        self._head_publish_failures = 0
+        self._published_twist = (0., 0., 0.)
+        self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
+        self._last_head_decision = None
+        self._last_head_message = None
         self._last_tick = 0.0
 
         self._config = policy_mod.Config(**{
@@ -187,15 +229,38 @@ class NaviPlugin:
         from collections import deque
         self._recent = deque(maxlen=int(self._cfg.get("stable_frames", 10)))
         self._depth_map = None
+        self._depth_raw = None
+        self._view_depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
+        self._depth_source_ms = None
+        self._depth_header_host_time = False
+        self._depth_mount_required = False
+        self._depth_source_ns = None
+        self._depth_capture_ms = None
+        self._depth_frame_id = None
+        self._depth_vendor = {}
+        self._depth_mounts = {}
+        self._latest_mount = None
+        self._latest_mount_ms = 0
+        self._latest_mount_recv_ms = 0
+        self._static_depth_mount = None
+        self._depth_mount_validated: bool | None = None
+        self._depth_frames = {}
+        self._paired_depth = None
+        self._motion_samples = deque(maxlen=256)
         self._odom = None
         self._odom_ms = 0
+        self._lidar_points = None
+        self._lidar_ms = 0
+        self._lidar_meta = {}
+        self._lidar_scan_interface = {}
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
         self._acp_action_id = ""
         self._limit_notes: list = []
+        self._head_limit_notes: list = []
         self._response_notes: list = []
         self._odom_notes: list = []
         # What `_adopt_camera` had to change or assume. Separate from
@@ -245,18 +310,33 @@ class NaviPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "list_visible_objects",
-                                        "navigate_to", "stop_navigation",
+                                        "navigate_to", "rotate_to", "stop_navigation",
                                         "pause", "resume", "info", "config"]},
                     "target": {"type": "string",
-                               "description": "要走过去的东西。用 list_visible_objects "
+                               "description": "目标物体名称。用 list_visible_objects "
                                               "返回的 key（如 chair#azure）最准；"
                                               "也接受纯名字，但同名多个时挑哪一个不保证"},
+                    "continuous": {"type": "boolean", "default": True,
+                                   "description": "rotate_to 模式：true 持续跟随目标旋转直到 "
+                                                  "stop_navigation；false 对准一次即完成回调"},
+                    "search": {"type": "boolean",
+                               "description": "rotate_to 丢失目标时是否原地旋转搜索。"
+                                              "接 head_servo 时自动左右往复扫视"},
+                    "actuator": {"type": "string",
+                                 "enum": ["auto", "head", "base"],
+                                 "default": "auto",
+                                 "description": "rotate_to 执行器选择（同时接 loco_servo 与 head_servo 时生效）："
+                                                "auto=底盘水平对准+头部上下俯仰；"
+                                                "head=仅转头跟随（底盘静止）；"
+                                                "base=仅转底盘（头部回正）。"},
                     **{key: dict(spec) for key, spec in tuning_properties.items()},
                     "stop_tolerance_m": dict(stop_tolerance_spec),
                     # Handed over by agent-core from the card wired downstream.
                     # Not operator-editable: it is a reading of another card,
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
+                    "control_interfaces": {"type": "object"},
+                    "scan_info": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -291,8 +371,20 @@ class NaviPlugin:
                             "「跟着那个人」），用普通名字即可，不必先 "
                             "list_visible_objects —— 那一步在这里只是多一次往返。",
                     },
+                    "rotate_to": {
+                        "params": ["target", "continuous", "search", "actuator"],
+                        "required": ["target"],
+                        "description":
+                            "仅旋转对准或持续跟随视觉目标（不前进也不横移）。"
+                            "单接 loco_servo 时输出 wz 控制机器人底盘旋转；"
+                            "单接 head_servo 时输出 wy + wz 控制头部上下和左右旋转跟随；"
+                            "同时接 loco_servo 与 head_servo 时可通过 actuator 选择 "
+                            "auto（底盘水平+头部俯仰）/ head（仅转头，底盘不动）/ base（仅转底盘）。"
+                            "默认 continuous=true 持续跟随直到调用 stop_navigation；"
+                            "设为 continuous=false 时对准后即完成并回调。",
+                    },
                     "stop_navigation": {"params": [],
-                                        "description": "停止导航，放弃当前目标"},
+                                        "description": "停止导航或旋转跟随，放弃当前目标"},
                     "pause": {"params": [], "description": "暂停，保留目标"},
                     "resume": {"params": [], "description": "继续"},
                     "config": {
@@ -303,7 +395,7 @@ class NaviPlugin:
                     },
                 },
                 # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to"], "timeout": 300},
+                "x-completion": {"actions": ["navigate_to", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
                 "x-is-dangerous": True,
@@ -335,21 +427,25 @@ class NaviPlugin:
             # the moment this one fails to start, which reads like a wiring
             # problem on a canvas that is wired correctly.
             "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
-                           "desc": "motus.control/1 twist 指令流"},
+                           "desc": "motus.control/1 twist 底盘主控速度流（接 loco_servo）"},
                           {"topic": self._view_topic, "format": "image/jpeg",
                            "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
-                                   "距离、三个轴的指令。只给人看"}],
+                                   "距离、三个轴的指令。只给人看"},
+                          {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT,
+                           "desc": "头部协调角速度流（可选，接 head_servo，与 loco_servo 联动实现先转头找目标及避障中安全盯目标；也可单独接线做纯转头 rotate_to）"}],
             "topic_in": [
                 {"format": "data/json",
-                 "desc": "vop 的检测结果（必需）"},
+                 "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
                 {"format": "image/jpeg",
                  "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
                          "于是一眼能同时看到它看见了什么和它在反应什么"},
                 {"format": "image/depth-zlib",
-                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一）"},
+                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
+                {"format": "sensor/pointcloud",
+                 "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
             ],
         }]
 
@@ -363,6 +459,8 @@ class NaviPlugin:
             return self._list_visible_objects()
         if action == "navigate_to":
             return self._navigate_to(args)
+        if action == "rotate_to":
+            return self._rotate_to(args)
         if action == "stop_navigation":
             return self._stop_navigation()
         if action == "pause":
@@ -391,6 +489,8 @@ class NaviPlugin:
 
     def _start(self, args: dict):
         with self._lock:
+            if self._stopping:
+                return self._error("stop in progress")
             if self._running or self._starting:
                 return self._error("already running")
             self._starting = True
@@ -398,14 +498,17 @@ class NaviPlugin:
         try:
             result = self._start_impl(args)
             with self._lock:
-                cancelled = self._start_cancelled
-            if cancelled:
-                self._unwind()
-                return {"state": "idle", "message": "启动已取消"}
-            return result
-        finally:
+                if not self._start_cancelled:
+                    self._starting = False
+                    return result
+            self._unwind()
+        except BaseException:
             with self._lock:
                 self._starting = False
+            raise
+        with self._lock:
+            self._starting = False
+        return {"state": "idle", "message": "启动已取消"}
 
     def _start_impl(self, args: dict):
         # No downstream is **not** a reason to refuse starting.
@@ -420,6 +523,12 @@ class NaviPlugin:
         # where hardware moves, and a mismatched action space has to be refused
         # at start rather than failing one command at a time at 10 Hz.
         descriptor = args.get("control_interface") or {}
+        per_port = args.get("control_interfaces") or {}
+        head_descriptor = {}
+        if isinstance(per_port, dict) and per_port:
+            descriptor = per_port.get("0") if isinstance(per_port.get("0"), dict) else {}
+            if "2" in per_port and isinstance(per_port["2"], dict):
+                head_descriptor = per_port["2"]
         capabilities = self._capabilities()
 
         if descriptor:
@@ -432,6 +541,27 @@ class NaviPlugin:
                 return self._error(
                     f"下游 mode 是 {mode!r}，这张卡片只会产生 {CONTROL_MODE!r} —— "
                     "它输出的是底盘速度，不是关节角")
+
+        if head_descriptor:
+            head_problems = negotiate.check(capabilities, head_descriptor, label="头部协调策略")
+            if head_problems:
+                return self._error("头部协调输出与下游动作空间不匹配："
+                                   + "；".join(head_problems))
+            if head_descriptor.get("mode") != CONTROL_MODE:
+                return self._error(
+                    f"头部协调下游 mode 是 {head_descriptor.get('mode')!r}，只接受 {CONTROL_MODE!r}")
+            # The canvas already keeps loco_servo off port 2 by format
+            # (`control/head_velocity`); this guards descriptors that reach
+            # start some other way, by what the action space can do.
+            if _translates(head_descriptor):
+                return self._error(
+                    "head_cmd（port 2）只能接头部/云台旋转执行器，"
+                    "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
+            if descriptor:
+                if not _translates(descriptor):
+                    return self._error(
+                        "同时连接 cmd（port 0）与 head_cmd（port 2）时，"
+                        "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
 
         # Fit the policy's ceilings to the robot before the first tick.
         #
@@ -449,10 +579,13 @@ class NaviPlugin:
                 and k != "stop_tolerance_m")
         })
         self._limit_notes = policy_mod.adopt_limits(self._config, descriptor)
+        self._head_limit_notes = policy_mod.adopt_head_limits(self._config, head_descriptor)
         self._response_notes = policy_mod.adopt_response(self._config, descriptor)
 
         rate = negotiate.effective_rate(capabilities, descriptor,
                                         self._cfg.get("rate_hz"))
+        if head_descriptor:
+            rate = min(rate, negotiate.effective_rate(capabilities, head_descriptor, rate))
 
         inputs = list(args.get("input_topics") or [])
         single = args.get("input_topic")
@@ -463,20 +596,46 @@ class NaviPlugin:
             if self._running:
                 return self._error("already running")
             self._descriptor = descriptor
+            self._head_descriptor = head_descriptor
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
+            self._head_ttl_ms = (negotiate.ttl_ms(rate, head_descriptor)
+                                 if head_descriptor else self._ttl_ms)
             self._seq = 0
+            self._head_seq = 0
             self._published = 0
+            self._head_published = 0
+            self._publish_failures = 0
+            self._head_publish_failures = 0
+            self._last_decision = None
+            self._last_head_decision = None
+            self._last_head_message = None
+            self._published_twist = (0., 0., 0.)
+            self._published_until_s = 0.
+            self._last_tick = 0.
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
-            self._running = True
 
+        with self._obs_lock:
+            self._image_jpeg = None
+            self._image_ms = 0
+            self._objects = self._odom = self._depth_map = self._depth_raw = self._view_depth_map = None
+            self._objects_ms = self._odom_ms = self._depth_ms = 0
+            self._lidar_points = None
+            self._lidar_ms = 0
+            self._lidar_meta = {}
+            self._lidar_scan_interface = {}
+            self._latest_mount = None
+            self._latest_mount_ms = 0
+            self._latest_mount_recv_ms = 0
+            self._depth_bands = {}
+            self._recent.clear()
         try:
             self._open_publisher()
             binding, problem = self._bind_inputs(
                 self._node, inputs, args.get("camera_info"),
-                args.get("input_bindings"),
+                args.get("input_bindings"), args.get("scan_info"),
             )
         except Exception as error:                            # noqa: BLE001
             self._unwind()
@@ -494,11 +653,21 @@ class NaviPlugin:
         # after `adopt_limits` — the corridor's half-width is read from the
         # chassis footprint and its *angular* extent from the camera, and both
         # have to be settled before the first tick converts one into the other.
+        watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
+        if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
+            self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+        length = (descriptor.get("footprint") or {}).get("half_length")
+        if type(length) in (int, float) and math.isfinite(length) and length > 0.:
+            self._config.reactive_rear_m = 2. * length
         camera_problem = self._adopt_camera(args.get("camera_info"), binding)
         if camera_problem:
             self._unwind()
             return self._error(camera_problem)
 
+        source = camera_mod.for_topic(args.get("input_bindings"), binding.get("depth_map"))
+        self._config.reactive_unregistered_depth = (
+            source.get("registration_to_color") == "unknown"
+            or self._depth_vendor.get("registration_to_color") == "unknown")
         self._binding = binding
         # Callers may supply producer contracts keyed by the actual wired
         # topic.  Selecting only after role binding prevents a second odometry
@@ -511,6 +680,9 @@ class NaviPlugin:
         if interface is None:
             interface = args.get("odom_interface")
         self._adopt_odom_interface(interface, bound_topic=binding.get("odom"))
+        with self._lock:
+            self._running = True
+        self._activate_node()
         log.info("navi started: topic=%s %.1f Hz ttl=%d ms inputs=%s",
                  self._topic, rate, self._ttl_ms, binding)
         return {"state": "running", "topic": self._topic, "rate_hz": rate,
@@ -598,13 +770,47 @@ class NaviPlugin:
         depth has always been available and would produce confidently wrong
         distances. Now that both sides declare an `id`, it is a comparison.
         """
-        from .camera import camera_id, for_topic
+        from .camera import camera_id, for_topic, horizontal_intrinsics
 
         depth_topic = binding.get("depth_map") or binding.get("depth_summary")
         depth_decl = for_topic(declarations, depth_topic) if depth_topic else {}
-        self._camera_notes = policy_mod._adopt_camera(self._config, depth_decl)
-
         objects_decl = for_topic(declarations, binding.get("objects"))
+        # Rotation-only cards (e.g. head_servo) may run without depth; fall back
+        # to the RGB camera declaration carried on VOP's objects topic.
+        fov_decl = depth_decl if depth_topic else objects_decl
+        self._camera_notes = policy_mod._adopt_camera(self._config, fov_decl)
+        self._config.reactive_intrinsics = horizontal_intrinsics(depth_decl)
+        vendor = depth_decl.get("vendor")
+        vendor = vendor if isinstance(vendor, dict) else {}
+        self._depth_vendor = vendor
+        self._config.reactive_vertical_intrinsics = camera_mod.vertical_intrinsics(depth_decl)
+        clock = vendor.get("clock_reference")
+        self._depth_header_host_time = (
+            (isinstance(clock, dict) and clock.get("timestamp_basis") == "host_realtime")
+            or vendor.get("timestamp_source") == "driver_receive"
+        )
+        with self._obs_lock:
+            self._depth_mount_required = bool(binding.get("depth_map") and (
+                camera_mod.mount_topic(vendor) or vendor.get("body_mount_required") is True))
+            self._motion_samples.clear()
+            self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
+            self._depth_frame_id = None
+            self._depth_mounts.clear()
+            self._latest_mount = None
+            self._latest_mount_ms = 0
+            self._latest_mount_recv_ms = 0
+            self._static_depth_mount = None
+            self._depth_mount_validated = None
+            self._depth_frames.clear()
+            self._paired_depth = None
+            declared_mount = vendor.get("body_mount")
+            if isinstance(declared_mount, dict) and declared_mount.get("mode") == "static" and "matrix" in declared_mount:
+                static_sample = dict(declared_mount)
+                static_sample.setdefault("status", "available")
+                parsed = camera_mod.capture_mount(vendor, static_sample)
+                if parsed is not None:
+                    _, self._static_depth_mount, self._depth_mount_validated = parsed
+
         self._objects_frame = (objects_decl.get("width") or 0,
                                objects_decl.get("height") or 0)
         depth_id, objects_id = camera_id(depth_decl), camera_id(objects_decl)
@@ -633,6 +839,7 @@ class NaviPlugin:
         每一项都带 `key`，那是 navigate_to 应当收到的东西：名字区分不了两把不同
         颜色的椅子，而 key 可以。
         """
+        self._resolve_depth()
         with self._obs_lock:
             frames = list(self._recent)
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -700,6 +907,20 @@ class NaviPlugin:
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
+            if self._binding and not self._binding.get("objects"):
+                return self._error("视觉目标导航需要 VOP 检测结果")
+            if self._head_descriptor and not self._descriptor:
+                return self._error("仅连接头部执行器，无法执行 navigate_to；请改用 rotate_to")
+            if self._config.vx_max <= 0 and self._config.vy_max <= 0:
+                return self._error(
+                    "下游执行器没有平移自由度（vx/vy 均为 0），无法执行 navigate_to；"
+                    "请改用 rotate_to")
+            if self._binding and not (
+                    self._binding.get("depth_map")
+                    or self._binding.get("depth_summary")):
+                return self._error(
+                    "navigate_to 需要深度输入（深度图或深度摘要）；"
+                    "若只需旋转跟随目标，请改用 rotate_to")
             # Tolerance is a property of this action, not persistent card
             # configuration.  Start each target from the strict default so a
             # generous tolerance used for one approach cannot leak into the
@@ -729,6 +950,7 @@ class NaviPlugin:
             # the search direction and the stuck timer both refer to a target
             # that is no longer being chased.
             self._state = policy_mod.State(target=target)
+            self._last_tick = time.time()
             self._paused = False
             # **The card mints this, agent-core does not supply it.** The ACP
             # contract runs the other way from what it looks like: an async tool
@@ -763,6 +985,97 @@ class NaviPlugin:
         if visible and not self._matches_anything(target, visible):
             out["warning"] = (f"目标 {target!r} 不在当前可见列表里，将转身搜索；"
                               f"若它其实就在眼前，多半是 key 抄错了")
+            out["visible_now"] = visible
+        return out
+
+    def _rotate_to(self, args: dict):
+        target = (args.get("target") or "").strip()
+        if not target:
+            return self._error("rotate_to 需要 target —— 一个 vop 认得的名字")
+        continuous = args.get("continuous", True)
+        if not isinstance(continuous, bool):
+            return self._error("rotate_to 的 continuous 必须是布尔值")
+        raw_search = args.get("search", None)
+        if raw_search is not None and not isinstance(raw_search, bool):
+            return self._error("rotate_to 的 search 必须是布尔值")
+        actuator = str(args.get("actuator") or "auto").strip().lower()
+        if actuator not in ("auto", "head", "base"):
+            return self._error("rotate_to 的 actuator 必须是 auto / head / base 之一")
+        with self._lock:
+            if self._starting:
+                return self._error("卡片正在启动，请稍后再试")
+            if not self._running:
+                return {"state": "idle",
+                        "message": "卡片未在运行，请先在画布上启动"}
+            if self._binding and not self._binding.get("objects"):
+                return self._error("rotate_to 需要 VOP 检测结果")
+            has_primary_head = (self._config.wy_max > 0 and self._config.vx_max <= 0
+                                and self._config.vy_max <= 0)
+            has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
+            # If only port 2 (head_cmd) is wired with no primary chassis on port 0,
+            # auto-route rotate_to to the secondary head actuator.
+            if actuator == "auto" and has_secondary_head and not self._descriptor:
+                actuator = "head"
+            if actuator == "head" and not (has_primary_head or has_secondary_head):
+                return self._error("未连接 head_servo，无法指定 actuator='head'")
+            if actuator == "base" and (has_primary_head or self._config.wz_max <= 0
+                                       or (self._head_descriptor and not self._descriptor)):
+                return self._error("当前未连接支持旋转的底盘执行器，无法指定 actuator='base'")
+            if self._config.wz_max <= 0 and self._config.wy_max <= 0 and not has_secondary_head:
+                return self._error("下游执行器没有旋转自由度（wy/wz 均为 0），无法执行 rotate_to")
+            if raw_search is None:
+                # Default: actively search when target is absent — ping-pong
+                # head scan on head_servo (wy_max > 0) or 360-degree turn on
+                # loco_servo (wz_max > 0).
+                if actuator == "head" and has_secondary_head:
+                    search = self._config.head_wz_max > 0
+                else:
+                    search = self._config.wz_max > 0 and (
+                        self._config.wy_max > 0 or self._config.search_rate > 0
+                    )
+            else:
+                can_yaw = (self._config.head_wz_max > 0
+                           if (actuator == "head" and has_secondary_head)
+                           else self._config.wz_max > 0)
+                search = raw_search and can_yaw
+            old_action_id, self._acp_action_id = self._acp_action_id, ""
+            old_target = self._state.target
+            if old_action_id:
+                result = {"status": "cancelled", "reason": "切换至旋转跟随目标", "target": old_target}
+                threading.Thread(target=self._post_acp, args=(old_action_id, "failed", result),
+                                 daemon=True, name="navi_acp").start()
+            self._state = policy_mod.State(
+                target=target,
+                mode="rotate",
+                rotate_continuous=continuous,
+                rotate_search=search,
+                rotate_actuator=actuator,
+            )
+            self._last_tick = time.time()
+            self._paused = False
+            action_id = ""
+            if not continuous:
+                self._state.rotate_deadline = time.monotonic() + _ACP_TIMEOUT_S - _ACP_CALLBACK_TIMEOUT_S
+                action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            if actuator == "head" and has_secondary_head:
+                axes = [axis for axis, cap in (("wy", self._config.head_wy_max),
+                                               ("wz", self._config.head_wz_max)) if cap > 0]
+            else:
+                axes = [axis for axis, cap in (("wy", self._config.wy_max),
+                                               ("wz", self._config.wz_max)) if cap > 0]
+        log.info("navi rotate_to: target=%r continuous=%s search=%s actuator=%s axes=%s",
+                 target, continuous, search, actuator, axes)
+        out = {"state": "running", "mode": "rotate", "target": target,
+               "continuous": continuous, "search": search, "actuator": actuator,
+               "axes": axes, "topic": self._topic, "degraded": self._degradations()}
+        if action_id:
+            out["action_id"] = action_id
+        visible = self._visible_keys()
+        if visible and not self._matches_anything(target, visible):
+            out["warning"] = (
+                f"目标 {target!r} 不在当前可见列表里"
+                + ("，将主动旋转搜索" if search else "，将等待目标进入视野")
+                + "；若它其实就在眼前，多半是 key 抄错了")
             out["visible_now"] = visible
         return out
 
@@ -807,6 +1120,8 @@ class NaviPlugin:
             # A paused policy does not tick, so it cannot clear its own gain
             # schedule before resume. Keep the track, but restart gain gently.
             self._state.adaptive_fwd_scale = 1.0
+            if self._paused and not halted:
+                self._last_tick = time.time()
             self._paused = bool(halted)
         return {"state": "paused" if halted else "running",
                 "target": self._state.target}
@@ -815,34 +1130,37 @@ class NaviPlugin:
         with self._lock:
             if self._starting and cancel_start:
                 self._start_cancelled = True
-            if not self._running:
+                # The start owner will unwind once it has finished binding.
+                return {"state": "stopped"}
+            if not self._running and self._node is None and self._view_thread is None:
                 return {"state": "idle"}
             self._running = False
+            self._stopping = True
             self._paused = False
+            self._view_stop.set()
             node, self._node = self._node, None
-            timer, self._timer = self._timer, None
+            self._timer = None
             self._publisher = None
+            self._head_publisher = None
+            self._view_publisher = None
 
-        self._cancel_pending_depth_bind(node)
-        if timer is not None and node is not None:
-            try:
-                node.destroy_timer(timer)
-            except Exception:                                 # noqa: BLE001
-                pass
-        if node is not None:
-            try:
-                if self._executor is not None:
+        try:
+            if node is not None and self._executor is not None:
+                try:
                     self._executor.remove_node(node)
-            except Exception:                                 # noqa: BLE001
-                pass
-            try:
+                except Exception as error:
+                    log.warning("navi could not detach stopped node: %s", error)
+            self._stop_view_thread()
+            self._cancel_pending_depth_bind(node)
+            if node is not None:
+                # destroy_node also destroys the timer and all subscriptions.
                 node.destroy_node()
-            except Exception:                                 # noqa: BLE001
-                pass
+        finally:
+            with self._lock:
+                self._stopping = False
         return {"state": "stopped"}
 
     def _unwind(self):
-        self._stop_view_thread()
         self._stop(cancel_start=False)
 
     def _stop_view_thread(self):
@@ -945,8 +1263,23 @@ class NaviPlugin:
                 # invisible in the panel.
                 "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT},
                               {"topic": self._view_topic,
-                               "format": "image/jpeg"}],
+                               "format": "image/jpeg"},
+                              {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT}],
+                "head_topic": self._head_topic,
+                "head_active": bool(self._config.head_wz_max > 0 or self._config.head_wy_max > 0),
+                "head_published": self._head_published,
+                "last_head": (
+                    {"mode": self._last_head_decision.mode,
+                     "reason": self._last_head_decision.reason,
+                     "values": self._last_head_decision.values,
+                     "cam_yaw_rad": self._last_head_decision.cam_yaw_rad,
+                     "cam_pitch_rad": self._last_head_decision.cam_pitch_rad,
+                     "desired_yaw_rad": self._last_head_decision.desired_yaw_rad}
+                    if self._last_head_decision else None
+                ),
                 "target": self._state.target,
+                "mode": self._state.mode if self._state.target else None,
+                "controller": "reactive" if self._running else None,
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},
@@ -959,6 +1292,7 @@ class NaviPlugin:
                            "response_yaw_gain": self._config.response_yaw_gain,
                            "vx_max": self._config.vx_max,
                            "vy_max": self._config.vy_max,
+                           "wy_max": self._config.wy_max,
                            "wz_max": self._config.wz_max,
                            "search_rate": self._config.search_rate,
                            "use_lateral": self._config.use_lateral,
@@ -983,6 +1317,10 @@ class NaviPlugin:
                 "objects_frame": list(self._objects_frame),
                 "image_age_ms": (int(time.time() * 1000) - self._image_ms
                                  if self._image_ms else None),
+                "lidar_age_ms": (int(time.time() * 1000) - self._lidar_ms
+                                 if self._lidar_ms else None),
+                "lidar_points": (int(len(self._lidar_points))
+                                 if self._lidar_points is not None else 0),
                 # Why the overlay has a box or has not, without guessing: how
                 # many detections arrived, how many carry a usable box, and how
                 # many of those are the thing being chased.
@@ -993,8 +1331,10 @@ class NaviPlugin:
                 # identical from downstream, and the difference is metres.
                 "degraded": self._degradations(),
                 "last": ({"status": decision.status, "reason": decision.reason,
+                          "values": decision.values,
                           "distance_m": decision.distance_m,
                           "bearing": decision.bearing,
+                          "pitch": getattr(decision, "pitch", None),
                           "k_fwd_effective": getattr(decision, "k_fwd_effective", None),
                           "k_yaw_effective": getattr(decision, "k_yaw_effective", None)}
                          if decision else None),
@@ -1014,19 +1354,32 @@ class NaviPlugin:
         if not self._running:
             return []
         out = []
-        if self._config.obstacle_stop_m >= self._config.arrival_distance_m:
+        rotation_only_downstream = (
+            self._config.vx_max <= 0 and self._config.vy_max <= 0
+            and (self._config.wy_max > 0 or self._config.wz_max > 0)
+        )
+        if not rotation_only_downstream and self._config.obstacle_stop_m >= self._config.arrival_distance_m:
             out.append(
                 f"障碍停车距离 obstacle_stop_m={self._config.obstacle_stop_m:g} m "
                 f"达到或超过到达阈值 arrival_distance_m={self._config.arrival_distance_m:g} m；"
                 "目标可能先触发避障停车而无法到达。请结合实际底盘外廓核对距离设置；"
                 "自适应P不会降低避障停车距离")
-        if not self._binding.get("depth_map"):
-            out.append("只接了深度摘要，没有深度图 —— 距离按目标所在的三分之一"
-                       "画面估计，精度明显变差；避障也退回按画面三等分判断，"
-                       "那是一个**角度**扇区，近处比机器人还窄（0.8 m 处只覆盖"
-                       "±0.16 m），肩膀会擦到判据之外的东西。摘要还无法表达"
-                       "「这一段有多少像素是有效的」，所以满是空洞的一段会被"
-                       "当成空旷")
+        if not self._binding.get("depth_map") and self._binding.get("depth_summary"):
+            out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
+                       "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
+        elif not self._binding.get("depth_map") and not rotation_only_downstream:
+            out.append("未连接深度输入，仅支持 rotate_to（无法执行 navigate_to）。")
+        elif self._binding.get("depth_map"):
+            mount = (self._depth_vendor or {}).get("body_mount")
+            if (isinstance(mount, dict) and mount.get("schema") == "motus.camera_mount/1"
+                    and not camera_mod.ground_origin(mount)):
+                out.append(
+                    f"相机声明了 body_mount，但 parent_frame={mount.get('parent_frame')!r} "
+                    "没有声明原点在地面（`origin: \"ground_projected\"`），"
+                    "**未启用机身投影**，退回 2D 相机模式。"
+                    "机身投影把外参的 z 当作相机离地高度来滤地面；若原点其实在骨盆或底盘平面，"
+                    "地面不会被滤掉，会被当成正前方一堵墙。"
+                    "请由该机型 Driver 把外参归一化到机身中心在地面的投影，并声明 origin。")
         if not self._binding.get("odom"):
             out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
                        "目标被遮挡时只能按**指令**（而非实测）推算它去了哪；"
@@ -1045,9 +1398,17 @@ class NaviPlugin:
             out.append("没有接驱动的底盘命令卡片 —— 指令只发到话题上，"
                        "不会驱动任何硬件（想看它算什么的话，这是对的）")
         out.extend(self._limit_notes)
+        out.extend(self._head_limit_notes)
         out.extend(self._response_notes)
         out.extend(self._odom_notes)
         out.extend(self._camera_notes)
+        if self._depth_mount_validated is False:
+            mount_mode = (self._depth_vendor.get("body_mount") or {}).get("mode")
+            mount_kind = "静态外参" if mount_mode == "static" else "动态外参"
+            out.append(f"相机{mount_kind}未经过精度标定验证（accuracy_validated=false），高度过滤结果仅供参考")
+        if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
+            warning = self._depth_vendor.get("calibration_warning")
+            out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
         if not all(self._objects_frame):
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
@@ -1090,6 +1451,8 @@ class NaviPlugin:
 
         ("/objects", "objects"),
         ("/state/odom", "odom"),
+        ("/state/laser_scan/points", "lidar"),
+        ("/laser_scan/points", "lidar"),
     )
 
     @staticmethod
@@ -1126,7 +1489,7 @@ class NaviPlugin:
             except Exception:                                 # noqa: BLE001
                 pass
 
-    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None):
+    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None, scan_info=None):
         """把连上来的话题分派到角色。
 
         **上游此刻有没有在发布，不参与这个判断。** 这一条是真机上换来的：
@@ -1145,11 +1508,24 @@ class NaviPlugin:
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
         """
         bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
-                 "image": ""}
+                 "image": "", "lidar": ""}
         unknown = []
 
         for topic in topics:
             role = self._role_of(topic)
+            if not role:
+                fmt = (self._declared_format(input_bindings, topic)
+                       or self._declared_format(declarations, topic))
+                # Older canvases only send topic names. VOP's /objects
+                # output names its camera even before DDS discovers it.
+                if fmt == "image/jpeg" or (
+                        not fmt and topic + "/objects" in topics):
+                    role = "image"
+                elif fmt == "sensor/pointcloud":
+                    t_low = topic.lower()
+                    if ((isinstance(scan_info, dict) and topic in scan_info)
+                            or ("camera" not in t_low and any(k in t_low for k in ("laser", "lidar", "scan")))):
+                        role = "lidar"
             if not role:
                 role, hint = self._role_from_graph(node, topic)
                 if not role:
@@ -1161,10 +1537,16 @@ class NaviPlugin:
             if not bound[role]:
                 bound[role] = topic
 
+        rotation_only = (
+            (bool(self._descriptor)
+             and self._config.vx_max <= 0 and self._config.vy_max <= 0
+             and (self._config.wy_max > 0 or self._config.wz_max > 0))
+            or (not self._descriptor and bool(self._head_descriptor))
+        )
         missing = []
         if not bound["objects"]:
             missing.append("vop 的检测结果")
-        if not bound["depth_map"] and not bound["depth_summary"]:
+        if not rotation_only and not bound["depth_map"] and not bound["depth_summary"]:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
             return bound, ("导航需要的观测没有连上：" + "、".join(missing)
@@ -1228,8 +1610,10 @@ class NaviPlugin:
                     selected = CompressedImage
                 if selected is None:
                     return False
-                callback = self._on_depth_map
-                node.create_subscription(selected, topic, callback, qos)
+                node.create_subscription(
+                    selected, topic, lambda msg: self._on_depth_map(msg, node=node), qos,
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
                 self._cancel_pending_depth_bind(node)
                 with self._lock:
                     if self._last_error.startswith(f"深度话题 {topic} 等待超过"):
@@ -1268,17 +1652,45 @@ class NaviPlugin:
                 self._depth_bind_topic = topic
                 self._depth_bind_deadline = time.monotonic() + _DEPTH_TYPE_WAIT_S
                 self._depth_bind_timer = node.create_timer(0.1, retry_depth)
+        if bound["depth_map"]:
+            vendor = camera_mod.for_topic(declarations, bound["depth_map"]).get("vendor")
+            mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
+            if mount:
+                bound["body_mount"] = mount
+                node.create_subscription(
+                    String, mount, lambda m: self._on_string("body_mount", m, node=node),
+                    _sensor_qos(depth=_DEPTH_PAIR_HISTORY),
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
         if bound["image"]:
             # Kept as bytes and decoded only when a frame is drawn: the camera
             # runs at 15 fps and the overlay at 5, so decoding on arrival would
             # spend two thirds of the work on frames nobody looks at.
-            node.create_subscription(CompressedImage, bound["image"],
-                                     self._on_image, qos)
+            node.create_subscription(
+                CompressedImage, bound["image"], self._on_image, qos,
+                **_cb_kwargs(_new_callback_group(node)),
+            )
+        obs_group = _new_callback_group(node)
         for role in ("objects", "depth_summary", "odom"):
+            # A summary has its own receipt time and cannot refresh a wired depth map.
+            if role == "depth_summary" and bound["depth_map"]:
+                continue
             if bound[role]:
                 node.create_subscription(
                     String, bound[role],
-                    lambda message, r=role: self._on_string(r, message), qos)
+                    lambda message, r=role: self._on_string(r, message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
+        if bound["lidar"]:
+            lidar_topic = bound["lidar"]
+            if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
+                self._lidar_scan_interface = dict(scan_info[lidar_topic])
+            from std_msgs.msg import UInt8MultiArray
+            node.create_subscription(
+                UInt8MultiArray, lidar_topic,
+                lambda message: self._on_lidar_pointcloud(message, node=node), qos,
+                **_cb_kwargs(obs_group),
+            )
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -1317,6 +1729,9 @@ class NaviPlugin:
             # produce distances from JPEG bytes; guessing wrong this way costs
             # only the loud "depth is not connected" refusal at start.
             return "image", ""
+        if any(n.endswith("UInt8MultiArray") for n in types):
+            if any(k in topic_lower for k in ("laser", "lidar", "scan")):
+                return "lidar", ""
         if any(n.endswith("String") for n in types):
             # Three different payloads ride on String and the name says
             # nothing, so a wrong guess means reading a depth summary as
@@ -1360,7 +1775,46 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
-    def _on_string(self, role, message):
+    def _store_lidar_scan(self, pts, meta, now: int):
+        """Store parsed LiDAR obstacles under `self._obs_lock`, without hiding close sparse returns."""
+        far = meta.get("far_returns")
+        total_pts = len(pts) + (len(far) if far is not None else 0)
+        recent_prev = (
+            self._lidar_points is not None
+            and self._lidar_ms > 0
+            and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)
+        )
+        if total_pts < 6 and recent_prev:
+            # Never suppress newly observed near-field obstacles on a sparse scan:
+            # merge them conservatively with the retained scan while keeping the
+            # previous scan's timestamp so a dead scanner still expires naturally.
+            if len(pts):
+                import numpy as np
+                self._lidar_points = (
+                    np.vstack((self._lidar_points, pts))
+                    if len(self._lidar_points) else pts
+                )
+            return
+        self._lidar_points = pts
+        self._lidar_meta = meta
+        self._lidar_ms = now
+
+    def _on_lidar_pointcloud(self, message, *, node=None):
+        """Receive Motus `sensor/pointcloud` UInt8MultiArray bytes from a LiDAR card."""
+        try:
+            raw = bytes(message.data)
+        except Exception:                                     # noqa: BLE001
+            return
+        pts, meta = lidar_mod.parse_pointcloud(raw, scan_interface=self._lidar_scan_interface)
+        now = int(time.time() * 1000)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            self._store_lidar_scan(pts, meta, now)
+
+    def _on_string(self, role, message, *, node=None):
+        if role == "body_mount" and self._static_depth_mount is not None:
+            return
         try:
             payload = json.loads(message.data)
         except Exception:                                     # noqa: BLE001
@@ -1368,7 +1822,10 @@ class NaviPlugin:
         if not isinstance(payload, dict):
             return
         now = int(time.time() * 1000)
+        paired_received = None
         with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
             if role == "objects":
                 self._objects = self._normalise_boxes(payload)
                 self._objects_ms = now
@@ -1376,6 +1833,36 @@ class NaviPlugin:
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
+            elif role == "body_mount":
+                measurement = camera_mod.capture_mount(self._depth_vendor, payload)
+                if measurement is not None:
+                    stamp_ns, mount, validated = measurement
+                    is_static = (self._depth_vendor.get("body_mount") or {}).get("mode") == "static"
+                    if is_static:
+                        self._depth_mount_validated = validated
+                        self._static_depth_mount = mount
+                        if self._depth_source_ns is not None:
+                            paired_received = self._pair_depth(self._depth_source_ns)
+                    else:
+                        if payload.get("status") == "unavailable" and (
+                                stamp_ns in self._depth_mounts
+                                or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
+                                and stamp_ns not in self._depth_frames):
+                            return
+                        self._depth_mount_validated = validated
+                        self._depth_mounts[stamp_ns] = mount
+                        self._latest_mount = mount
+                        self._latest_mount_recv_ms = now
+                        self._latest_mount_ms = (
+                            stamp_ns // 10**6
+                            if (self._depth_header_host_time and type(stamp_ns) is int and 0 < stamp_ns // 10**6 <= now)
+                            else now
+                        )
+                        paired_received = self._pair_depth(stamp_ns)
+                        if len(self._depth_mounts) > 32:
+                            # Retain transforms for the eight buffered depth frames.
+                            oldest = next(stamp for stamp in self._depth_mounts if stamp not in self._depth_frames)
+                            self._depth_mounts.pop(oldest)
             elif role == "odom":
                 # All three axes the policy uses, not just `vx`. The stuck
                 # detector only ever wanted forward speed, but the tracker
@@ -1406,6 +1893,17 @@ class NaviPlugin:
                     # Backwards compatibility for old producers whose timing
                     # contract predates stamp_source.
                     self._odom_ms = now
+                if (0 < self._odom_ms <= now
+                        and (not self._motion_samples or self._motion_samples[-1][0] < self._odom_ms)):
+                    vx, vy, wz = (self._odom[k] for k in ("vx", "vy", "wz"))
+                    # The experiment commands a differential body twist.
+                    twist = (vx, vy if vy is not None else 0., wz)
+                    if not all(v is not None and math.isfinite(v) for v in twist):
+                        twist = None
+                    self._motion_samples.append((self._odom_ms, twist))
+
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
 
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
@@ -1413,43 +1911,191 @@ class NaviPlugin:
             self._image_jpeg = bytes(message.data)
             self._image_ms = int(time.time() * 1000)
 
-    def _set_depth_map(self, depth):
-        with self._obs_lock:
-            self._depth_map = depth
-            self._depth_bands = depth_mod.nearest_by_band(depth)
-            self._depth_ms = int(time.time() * 1000)
+    def _pair_depth(self, source_ns):
+        frame = self._depth_frames.get(source_ns)
+        mount = (self._static_depth_mount
+                 if self._static_depth_mount is not None
+                 else self._depth_mounts.get(source_ns))
+        if frame is not None and mount is not None and (
+                self._paired_depth is None or self._paired_depth[0] < source_ns):
+            self._paired_depth = source_ns, *frame, mount
+            return frame[1]  # First local receipt of this depth frame.
+        return None
 
-    def _on_depth_map(self, message):
+    def _resume_on_depth_pair(self, received_ms):
+        # A delayed transform can complete a valid pair between timer ticks.
+        # Re-run the normal decision once, including the newest raw-depth veto.
+        with self._lock:
+            if (self._timer is None or not self._running or self._paused
+                    or self._last_decision is None
+                    or self._last_decision.reason != policy_mod.WAITING_FOR_DEPTH_MOUNT):
+                return
+            # A due timer can already be queued on this callback group.
+            if self._timer.is_ready():
+                return
+            now = time.time()
+            last_send = self._published_until_s - self._ttl_ms / 1000.
+            if now - last_send < 1. / self._rate_hz:
+                return
+            depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
+            if not 0 <= int(now * 1000) - received_ms <= depth_age:
+                return
+            before = self._published
+            self._tick()
+            if self._published != before:
+                self._timer.reset()
+
+    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None,
+                       capture_ms=None, frame_id=None, node=None):
+        if received_ms is None:
+            received_ms = int(time.time() * 1000)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
+            self._depth_map = depth
+            self._view_depth_map = depth
+            self._depth_raw = None
+            self._depth_bands = depth_mod.nearest_by_band(depth)
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = frame_id or self._depth_vendor.get("frame_id")
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (depth, received_ms, self._depth_frame_id)
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
+
+    def _resolve_depth(self):
+        """Decode the latest compressed depth frame on demand, outside `_obs_lock`."""
+        with self._obs_lock:
+            raw = self._depth_raw if self._depth_map is None else None
+            raw_ns = self._depth_source_ns
+            paired = self._paired_depth
+            paired_raw = (paired[1] if paired is not None
+                          and isinstance(paired[1], (bytes, bytearray)) else None)
+            paired_ns = paired[0] if paired_raw is not None else None
+        if raw is not None:
+            try:
+                decoded = depth_mod.decode(raw)
+                bands = depth_mod.nearest_by_band(decoded)
+            except depth_mod.DepthError as error:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_raw = None
+                        self._depth_ms = 0
+                with self._lock:
+                    self._last_error = f"深度图解码失败：{error}"
+            else:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_map = decoded
+                        self._view_depth_map = decoded
+                        self._depth_bands = bands
+                        self._depth_raw = None
+                    if raw_ns is not None and raw_ns in self._depth_frames and self._depth_frames[raw_ns][0] is raw:
+                        _, rec_ms, fid = self._depth_frames[raw_ns]
+                        self._depth_frames[raw_ns] = (decoded, rec_ms, fid)
+                    if self._paired_depth is not None and self._paired_depth[1] is raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                        if paired_raw is raw:
+                            paired_raw = None
+        if paired_raw is not None:
+            try:
+                decoded = depth_mod.decode(paired_raw)
+            except depth_mod.DepthError:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        self._paired_depth = None
+            else:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                    if paired_ns is not None and paired_ns in self._depth_frames and self._depth_frames[paired_ns][0] is paired_raw:
+                        _, rec_ms, fid = self._depth_frames[paired_ns]
+                        self._depth_frames[paired_ns] = (decoded, rec_ms, fid)
+
+    def _on_depth_map(self, message, *, node=None):
+        """Store compressed depth bytes in the ROS callback; decode lazily on tick."""
+        received_ms = int(time.time() * 1000)
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
             return
-        try:
-            depth = depth_mod.decode(data)
-        except depth_mod.DepthError as error:
-            with self._lock:
-                self._last_error = f"深度图解码失败：{error}"
-            return
-        self._set_depth_map(depth)
-
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
+        sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        source_ms = source_ns = capture_ms = None
+        if type(sec) is int and sec >= 0 and type(nsec) is int and 0 <= nsec < 10**9 and (sec or nsec):
+            ns = sec * 10**9 + nsec
+            capture_ms = ns / 1e6
+            if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
+                source_ms, source_ns = ns // 10**6, ns
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
+            self._depth_raw = data
+            self._depth_map = None
+            self._depth_bands = {}
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (data, received_ms, self._depth_frame_id)
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
     def _open_publisher(self):
         from rclpy.node import Node
         from sensor_msgs.msg import CompressedImage
         from std_msgs.msg import String
 
         node = Node(f"navi_{abs(hash(self._topic)) % 100000}")
+        with self._lock:
+            self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
+        self._head_publisher = node.create_publisher(String, self._head_topic, 10)
         if self._view_hz > 0:
+            self._view_failed = False
             self._view_publisher = node.create_publisher(
                 CompressedImage, self._view_topic, 2)
             self._view_queue = queue.Queue(maxsize=1)
             self._view_stop = threading.Event()
             self._view_thread = threading.Thread(
-                target=self._view_worker, daemon=True, name="navi_view")
+                target=self._view_worker, args=(self._view_queue, self._view_stop, self._view_publisher),
+                daemon=True, name="navi_view")
             self._view_thread.start()
-        self._timer = node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
-        self._executor.add_node(node)
-        with self._lock:
-            self._node = node
+
+    def _activate_node(self):
+        """Start the ROS timer and add the node to the executor after full setup."""
+        if (self._node is None or self._executor is None
+                or not hasattr(self._node, "create_timer")
+                or not hasattr(self._executor, "add_node")):
+            return
+        if self._timer is None:
+            self._timer = self._node.create_timer(
+                1.0 / max(self._rate_hz, 0.1), self._tick,
+                **_cb_kwargs(_new_callback_group(self._node)),
+            )
+        self._executor.add_node(self._node)
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
@@ -1460,17 +2106,105 @@ class NaviPlugin:
         and "never arrived" are the same thing to the decision — both mean the
         card cannot see, and both must stop the robot.
         """
-        now = int(time.time() * 1000)
-        max_age = self._config.max_obs_age_ms
-        with self._obs_lock:
-            objects = self._objects if now - self._objects_ms <= max_age else None
-            fresh_depth = now - self._depth_ms <= max_age
-            depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
-                     if fresh_depth else None)
-            odom_age = now - self._odom_ms
-            odom = (self._odom
-                    if 0 <= odom_age <= self._odom_max_age_ms else None)
-        return objects, depth, odom
+        for attempt in range(3):
+            self._resolve_depth()
+            now = int(time.time() * 1000)
+            max_age = self._config.max_obs_age_ms
+            with self._obs_lock:
+                if attempt < 2 and self._depth_map is None and self._depth_raw is not None:
+                    continue
+                objects = self._objects if now - self._objects_ms <= max_age else None
+                feedback_age = self._odom_max_age_ms
+                feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
+                depth_age = self._config.max_depth_age_ms or max_age
+                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                fresh_verified_lidar = (
+                    self._lidar_points is not None
+                    and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
+                    and bool(self._lidar_meta.get("verified_mount"))
+                )
+                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
+                fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
+                               and now - self._depth_ms <= bridge_age)
+                depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
+                         if fresh_depth else None)
+                if depth is not None:
+                    stamp = self._depth_source_ms or self._depth_ms
+                    # Receipt freshness is checked above. Check transport age
+                    # when the frame arrived, and enforce total capture-to-now age
+                    # when the depth header uses host wall-clock time so outgoing
+                    # commands never exceed downstream staleness gates.
+                    if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
+                        depth = None
+                    else:
+                        delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
+                        # Uncompensated depth and head-mounted RGB-D (body_mount)
+                        # must satisfy total capture-to-now age <= registered_age
+                        # so outgoing commands stay below downstream staleness gates.
+                        # When fresh verified 360-deg LiDAR is online, bridge brief
+                        # depth drops up to 1000 ms at reduced speed instead of
+                        # triggering an abrupt BLIND brake.
+                        host_aged = self._depth_header_host_time and (delta is None or self._depth_mount_required)
+                        stale_beyond_normal = ((now - self._depth_ms > depth_age and delta is None)
+                                               or (host_aged and now - stamp > registered_age))
+                        stale_beyond_bridge = ((now - self._depth_ms > bridge_age and delta is None)
+                                               or (host_aged and now - stamp > bridge_age))
+                        if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
+                            depth = None
+                        else:
+                            if stale_beyond_normal or now - self._depth_ms > registered_age:
+                                depth["depth_stale_lidar_guard"] = True
+                            depth["frame_id"] = self._depth_frame_id
+                            depth["capture_ms"] = self._depth_capture_ms
+                            depth["received_ms"] = self._depth_ms
+                            depth["age_ms"] = now - self._depth_ms
+                            depth["source_ms"] = self._depth_source_ms
+                            depth["body_mount_required"] = self._depth_mount_required
+                            depth["body_from_optical"] = (
+                                self._static_depth_mount
+                                if self._static_depth_mount is not None
+                                else self._depth_mounts.get(self._depth_source_ns)
+                            )
+                            depth["planar_delta"] = delta
+                            if depth["body_from_optical"] is None and self._paired_depth is not None:
+                                paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
+                                paired_ms = paired_ns // 10**6
+                                if (not isinstance(paired_map, (bytes, bytearray))
+                                        and now - paired_received <= registered_age
+                                        and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS):
+                                    p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
+                                    if p_delta is not None:
+                                        depth.update(paired_map=paired_map, body_from_optical=mount,
+                                                     planar_delta=p_delta, paired_received_ms=paired_received,
+                                                     paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
+                odom_age = now - self._odom_ms
+                odom = (self._odom
+                        if 0 <= odom_age <= feedback_age else None)
+                if (self._latest_mount is not None
+                        and 0 <= now - self._latest_mount_recv_ms <= max_age):
+                    if depth is None:
+                        depth = {"map": None, "bands": {}}
+                    depth["head_from_optical"] = self._latest_mount
+                    depth["head_mount_ms"] = self._latest_mount_ms
+                if (self._lidar_points is not None
+                        and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms):
+                    lpts = self._lidar_points
+                    ldelta = odom_mod.planar_delta(
+                        self._motion_samples, self._lidar_ms, now, feedback_age)
+                    if ldelta is not None and len(lpts):
+                        lpts = reactive_mod.register_depth(lpts, ldelta)
+                    if depth is None:
+                        depth = {"map": None, "bands": {}}
+                    depth["lidar_points"] = lpts
+                    far = self._lidar_meta.get("far_returns")
+                    if far is not None and len(far):
+                        depth["lidar_far_returns"] = (
+                            reactive_mod.register_depth(far, ldelta) if ldelta is not None else far
+                        )
+                    depth["lidar_verified_mount"] = bool(
+                        self._lidar_meta.get("verified_mount"))
+                return objects, depth, odom
+        return None, None, None
 
     def next_command(self):
         """One tick of the policy, as a message or None.
@@ -1478,30 +2212,200 @@ class NaviPlugin:
         Public and ROS-free so the whole decision path — including the sequence
         numbers and the two timestamps — is testable without a node.
         """
+        with self._lock:
+            return self._next_command()
+
+    def _next_command(self, publisher=None):
         now = time.time()
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
-
+        live = publisher is not None
+        inactive_s = dt
+        if live:
+            # The preceding packet can cover part of this tracker interval,
+            # even when its replacement failed or depth went silent.
+            if any(self._published_twist):
+                inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
+            fraction = 1. - inactive_s / dt if dt > 0. else 0.
+            self._state.commanded = tuple(v * fraction for v in self._published_twist)
         objects, depth, odom = self.observation()
-        decision = policy_mod.step(detections=objects, depth=depth, odom=odom,
-                                   config=self._config, state=self._state,
-                                   dt=dt)
+        decide = policy_mod.decide_command if live else policy_mod.step
+        if (self._state.rotate_deadline is not None
+                and time.monotonic() >= self._state.rotate_deadline
+                and not self._state.failed_reason and not self._state.arrived):
+            self._state.failed_reason = "单次对准超时"
+            decision = policy_mod.Decision([0.0] * ACTION_DIM, policy_mod.FAILED, self._state.failed_reason)
+        else:
+            decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
+                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
+            decision = self._state.pending_stop
+        message = None
+        if decision.publishes:
+            try:
+                message = self._message_for(decision, depth, time.time())
+                if publisher is not None:
+                    from std_msgs.msg import String
+                    payload = String()
+                    payload.data = json.dumps(message, ensure_ascii=False)
+                    publisher.publish(payload)
+                    self._published += 1
+            except Exception as error:
+                if not live:
+                    raise
+                self._last_error = f"{type(error).__name__}: {error}"
+                self._publish_failures += 1
+                if self._publish_failures == 1 or self._publish_failures % 100 == 0:
+                    log.warning("navi publish failed (count=%d): %s",
+                                self._publish_failures, error)
+                if not any(decision.values):
+                    self._state.pending_stop = decision
+                self._state.arrived = False
+                decision = replace(decision, values=None, status="publish_failed",
+                                   reason=f"ROS 发布失败：{self._last_error}")
+                message = None
+            else:
+                if self._publish_failures:
+                    log.info("navi publish recovered after %d consecutive failures",
+                             self._publish_failures)
+                    self._publish_failures = 0
+                if live:
+                    values = message["values"]
+                    self._published_twist = (values[0], values[1], values[5])
+                    self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
+                    self._state.pending_stop = None
+                    self._state.arrived = decision.status == policy_mod.ARRIVED
+        rotating = self._state.mode == "rotate"
+        if rotating:
+            head_ok = self._step_head(decision=decision, detections=objects, depth=depth,
+                                      odom=odom, now=time.time(), dt=dt, live=live)
+            if not head_ok:
+                if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
+                    self._state.pending_stop = decision
+                    self._state.arrived = False
+                decision = replace(decision, status="publish_failed", head_values=None,
+                                   reason="头部指令发布失败")
+        if live:
+            decision = policy_mod.account_command(decision, self._state, self._config,
+                                                  dt if message is not None else inactive_s)
+            if message is None and time.time() < self._published_until_s:
+                self._state.commanded = self._published_twist
+            if decision.status == policy_mod.FAILED:
+                self._state.pending_stop = None
+                if message is not None:
+                    decision.values = message["values"]
         self._last_decision = decision
-        if not decision.publishes:
-            return None
+        if not rotating:
+            self._step_head(decision=decision, detections=objects, depth=depth,
+                            odom=odom, now=time.time(), dt=dt, live=live)
+        return message
 
-        # Lift the command out of the robot's deadband, or drop it to zero. The
-        # threshold comes from the downstream descriptor — it is a property of
-        # the robot, and this policy should not know any robot's numbers.
-        #
-        # **Which threshold depends on what the command itself asks for.** Some
-        # legged chassis declare a much smaller moving-yaw floor than their
-        # standstill floor. Applying the standstill figure to a command that
-        # also translates inflates a small correction and creates weaving.
-        values = policy_mod.apply_deadband(decision.values,
-                                           self._deadband_for(decision.values))
+    def _step_head(self, *, decision, detections, depth, now: float, dt: float,
+                   live: bool, odom=None) -> bool:
+        if self._config.head_wz_max <= 0.0 and self._config.head_wy_max <= 0.0:
+            self._last_head_decision = None
+            self._last_head_message = None
+            return True
+        head_dec = policy_mod.head_command(
+            decision=decision, detections=detections, depth=depth,
+            config=self._config, state=self._state, dt=dt, odom=odom,
+        )
+        self._last_head_decision = head_dec
+        if not head_dec.publishes:
+            self._last_head_message = None
+            return True
+        now_ms = int(now * 1000)
+        obs_ms = self._objects_ms or now_ms
+        if not any(head_dec.values):
+            obs_ms = now_ms
+        elif head_dec.mode in ("recenter", "scan") and (depth or {}).get("head_mount_ms"):
+            obs_ms = int(depth["head_mount_ms"])
+        elif head_dec.mode == "recenter" and (depth or {}).get("body_from_optical") is not None:
+            # Recentring uses the camera pose even when VOP has stopped.
+            obs_ms = depth.get("paired_received_ms") or depth.get("received_ms") or obs_ms
+            if self._depth_header_host_time:
+                obs_ms = depth.get("paired_source_ms") or depth.get("source_ms") or obs_ms
+        self._head_seq += 1
+        head_msg = build_message(
+            seq=self._head_seq,
+            values=head_dec.values,
+            mode=CONTROL_MODE,
+            dof=ACTION_DIM,
+            source=f"mcp__actucore__{self.PREFIX}_head",
+            stamp_ms=now_ms,
+            obs_stamp_ms=obs_ms,
+            ttl_ms=self._head_ttl_ms,
+            priority=int(self._cfg.get("priority", 50)),
+        )
+        if self._head_seq % _DESCRIPTOR_EVERY == 1:
+            head_msg["control_interface"] = self._head_descriptor or {
+                "control_interface": negotiate.SCHEMA,
+                "mode": CONTROL_MODE,
+                "dof": ACTION_DIM,
+                "joint_names": list(TWIST_AXES),
+            }
+        self._last_head_message = head_msg
+        if live:
+            if self._head_publisher is None:
+                return False
+            try:
+                from std_msgs.msg import String
+                payload = String()
+                payload.data = json.dumps(head_msg, ensure_ascii=False)
+                self._head_publisher.publish(payload)
+                self._head_published += 1
+                if self._head_publish_failures:
+                    log.info("navi head_cmd publish recovered after %d consecutive failures",
+                             self._head_publish_failures)
+                    self._head_publish_failures = 0
+            except Exception as error:                        # noqa: BLE001
+                self._head_publish_failures += 1
+                if self._head_publish_failures == 1 or self._head_publish_failures % 100 == 0:
+                    log.warning("navi head_cmd publish failed (%d consecutive): %s",
+                                self._head_publish_failures, error)
+                return False
+        return True
 
-        obs_ms = self._objects_ms or int(now * 1000)
+    def _message_for(self, decision, depth, now):
+        values = decision.values
+        now_ms = int(now * 1000)
+        obs_ms = self._objects_ms or now_ms
+        if not any(values):
+            obs_ms = now_ms
+        elif self._state.mode != "rotate" and depth:
+            lidar_fresh = (
+                bool(depth.get("lidar_verified_mount"))
+                and self._lidar_ms > 0
+                and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+            )
+            if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
+                depth_ms = int(self._lidar_ms)
+            else:
+                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+                if (self._depth_header_host_time
+                        and isinstance(source_ms, (int, float))
+                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                    depth_ms = int(source_ms)
+                else:
+                    depth_ms = recv_ms
+            # Unified multi-sensor freshness contract: when verified 360-deg
+            # LiDAR is actively guarding the chassis, use the freshest
+            # collision-safety timestamp (max of depth and LiDAR) and do not
+            # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
+            # downstream loco_servo's 600 ms hard-brake watchdog.
+            safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
+            track = self._state.tracker.track
+            if (decision.status == policy_mod.SEARCHING
+                    or self._state.reactive.target_heading is not None
+                    or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
+                obs_ms = safety_ms
+            elif lidar_fresh and (now_ms - int(obs_ms)) <= self._config.max_obs_age_ms + 500:
+                obs_ms = safety_ms
+            else:
+                obs_ms = min(obs_ms, safety_ms)
+        elif self._state.mode != "rotate":
+            obs_ms = now_ms
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):
@@ -1549,33 +2453,14 @@ class NaviPlugin:
             }
         return message
 
-    def _deadband_for(self, values) -> list:
-        """The floors that apply to *this* command.
-
-        `min_magnitude_moving` is optional, so a chassis that does not declare
-        one keeps the standing floors everywhere — the old behaviour, which errs
-        towards commanding too much rather than too little.
-        """
-        limits = (self._descriptor.get("limits") or {}) if self._descriptor else {}
-        standing = limits.get("min_magnitude")
-        moving = limits.get("min_magnitude_moving")
-        if not moving or not (values[0] or values[1]):
-            return standing
-        return list(moving)
-
     def _tick(self):
         with self._lock:
             publisher = self._publisher
             if publisher is None or not self._running or self._paused:
                 return
             try:
-                message = self.next_command()
-                if message is not None:
-                    from std_msgs.msg import String
-                    payload = String()
-                    payload.data = json.dumps(message, ensure_ascii=False)
-                    publisher.publish(payload)
-                    self._published += 1
+                self._next_command(publisher)
+                self._maybe_complete()
             except Exception as error:                        # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"
                 log.warning("navi tick failed: %s", error)
@@ -1586,8 +2471,6 @@ class NaviPlugin:
         # for. Drawing only while commands flow would make the overlay go dark
         # precisely when the robot stops explaining itself.
         self._publish_view()
-
-        self._maybe_complete()
 
     def _publish_view(self):
         """Hand the current decision to the render thread. **Never render here.**
@@ -1604,7 +2487,8 @@ class NaviPlugin:
         overlay frame from two seconds ago is worse than a dropped one, exactly
         as with the camera frames upstream.
         """
-        if self._view_queue is None or self._view_hz <= 0:
+        view_queue = self._view_queue
+        if view_queue is None or self._view_hz <= 0:
             return
         now = time.monotonic()
         if now < self._view_next_at:
@@ -1613,47 +2497,48 @@ class NaviPlugin:
 
         track = self._state.tracker.track
         with self._obs_lock:
-            jpeg = self._image_jpeg
+            age_ms = int(time.time() * 1000) - self._image_ms
+            jpeg = (self._image_jpeg
+                    if 0 <= age_ms <= self._config.max_obs_age_ms else None)
         snapshot = {
             # Arrays and payloads are *replaced* by their callbacks, never
             # mutated in place, so holding a reference is a safe snapshot.
-            "depth_m": self._depth_map,
+            "depth_m": self._depth_map if self._depth_map is not None else self._view_depth_map,
             "objects": self._objects,
             "jpeg": jpeg,
             "decision": self._last_decision,
             "track": self._state.tracker.describe(),
             # The scalar, not the Track: that object is mutated in place by the
             # tick and reading it from another thread would tear.
-            "bearing": track.bearing_rad if track is not None else None,
+            "bearing": (track.bearing_rad if track is not None
+                        else (self._state.rotate_bearing * self._config.half_fov_rad
+                              if self._state.rotate_bearing is not None else None)),
             "target": (self._state.target or "").strip().lower(),
             "clearance": self._state.last_clearance,
             "coverage": self._state.last_coverage,
         }
         try:
-            self._view_queue.put_nowait(snapshot)
+            view_queue.put_nowait(snapshot)
         except queue.Full:
             try:
-                self._view_queue.get_nowait()
+                view_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._view_queue.put_nowait(snapshot)
+                view_queue.put_nowait(snapshot)
             except queue.Full:
                 pass
 
-    def _view_worker(self):
+    def _view_worker(self, view_queue, stop, publisher):
         """Render and publish, off the command tick.
 
         A failure disables the port and is logged once: the command stream must
         carry on, and a log line per frame from a broken codec would bury it.
         """
-        while not self._view_stop.is_set():
+        while not stop.is_set():
             try:
-                snapshot = self._view_queue.get(timeout=0.5)
+                snapshot = view_queue.get(timeout=0.5)
             except queue.Empty:
-                continue
-            publisher = self._view_publisher
-            if publisher is None:
                 continue
             try:
                 from sensor_msgs.msg import CompressedImage
@@ -1673,13 +2558,17 @@ class NaviPlugin:
                 message = CompressedImage()
                 message.format = "jpeg"
                 message.data = view_mod.encode(frame)
+                if stop.is_set():
+                    return
                 publisher.publish(message)
             except Exception as error:                        # noqa: BLE001
+                if stop.is_set():
+                    return
                 if not self._view_failed:
                     self._view_failed = True
                     log.warning("navi view render failed, disabling it: %s",
                                 error, exc_info=True)
-                self._view_publisher = None
+                return
 
     def _box_stats(self) -> dict:
         """Why the overlay has a box or has not, without guessing.
@@ -1805,7 +2694,7 @@ class NaviPlugin:
         request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
                                   headers={"Content-Type": "application/json"})
         try:
-            _urllib.urlopen(request, timeout=10, context=context).read()
+            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
             log.info("navi ACP %s: %s", status, result.get("reason"))
         except Exception as error:                            # noqa: BLE001
             log.warning("navi ACP callback failed: %s", error)

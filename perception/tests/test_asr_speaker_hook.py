@@ -329,6 +329,7 @@ def test_info_resolves_both_output_topics():
     自己的 topic_out，一份都没改。
     """
     outs = asr_module._asr_topics_out("/mic/audio")
+    # Canvas connections address ports by index, so these two must never move.
     assert [t["topic"] for t in outs] == ["/mic/audio/asr", "/mic/audio/asr_background"]
     assert all(t["format"] == "data/json" for t in outs)
 
@@ -338,9 +339,9 @@ def test_the_two_ports_are_distinguishable():
     outs = asr_module._asr_topics_out("/mic/audio")
     descs = [t["desc"] for t in outs]
     assert all(descs), "desc 不能为空 —— 端口上显示的就是它"
-    assert len(set(descs)) == 2, "两个口的说明必须不一样"
+    assert len(set(descs)) == len(descs), "每个口的说明必须不一样"
     static = [t["desc"] for t in asr_module.TOOLS[0]["topic_out"]]
-    assert len(set(static)) == 2, "静态声明同理（未解析时显示的是它）"
+    assert len(set(static)) == len(static) == len(descs), "静态声明同理（未解析时显示的是它）"
 
 
 def test_disabled_background_is_said_on_the_port():
